@@ -7,6 +7,8 @@ import logging
 import time
 import uuid
 import wave
+
+import torch
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -23,7 +25,16 @@ from .verify import SpeakerVerifier, VerificationResult
 _LOGGER = logging.getLogger("handler")
 
 # Lock to prevent concurrent model inference
-_MODEL_LOCK = asyncio.Lock()
+_MODEL_LOCK: Optional[asyncio.Lock] = None
+_CACHE_LIMIT = 128 * 1024**2
+
+
+def _model_lock() -> asyncio.Lock:
+    # Python 3.8 binds locks to the current loop at construction.
+    global _MODEL_LOCK
+    if _MODEL_LOCK is None:
+        _MODEL_LOCK = asyncio.Lock()
+    return _MODEL_LOCK
 
 
 class SpeakerVerifyHandler(AsyncEventHandler):
@@ -147,7 +158,7 @@ class SpeakerVerifyHandler(AsyncEventHandler):
         sid = self._session_id
 
         # Run speaker verification
-        async with _MODEL_LOCK:
+        async with _model_lock():
             loop = asyncio.get_running_loop()
             verify_start = time.monotonic()
             result = await loop.run_in_executor(
@@ -209,7 +220,7 @@ class SpeakerVerifyHandler(AsyncEventHandler):
                 "[%s] Extracting speaker '%s' audio from %.1fs buffer",
                 sid, speaker_name, buffer_duration,
             )
-            async with _MODEL_LOCK:
+            async with _model_lock():
                 loop = asyncio.get_running_loop()
                 extract_start = time.monotonic()
                 forward_audio = await loop.run_in_executor(
@@ -268,7 +279,7 @@ class SpeakerVerifyHandler(AsyncEventHandler):
                 "[%s] Re-verifying with full %.1fs audio",
                 sid, audio_duration,
             )
-            async with _MODEL_LOCK:
+            async with _model_lock():
                 loop = asyncio.get_running_loop()
                 verify_start = time.monotonic()
                 result = await loop.run_in_executor(
@@ -287,7 +298,7 @@ class SpeakerVerifyHandler(AsyncEventHandler):
                 "[%s] No early verification (only %.1fs buffered), verifying now",
                 sid, audio_duration,
             )
-            async with _MODEL_LOCK:
+            async with _model_lock():
                 loop = asyncio.get_running_loop()
                 verify_start = time.monotonic()
                 result = await loop.run_in_executor(
@@ -312,7 +323,7 @@ class SpeakerVerifyHandler(AsyncEventHandler):
             asr_audio = audio_bytes
             extract_ms = 0.0
             if result.matched_speaker and audio_duration > 3.0:
-                async with _MODEL_LOCK:
+                async with _model_lock():
                     loop = asyncio.get_running_loop()
                     extract_start = time.monotonic()
                     asr_audio = await loop.run_in_executor(
@@ -488,6 +499,13 @@ class SpeakerVerifyHandler(AsyncEventHandler):
 
     async def _forward_to_upstream(self, audio_bytes: bytes) -> str:
         """Forward verified audio to the upstream ASR service."""
+        # On the Xavier the two CUDA processes share physical RAM.
+        if self.verifier.device == "cuda":
+            unused = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            if unused > _CACHE_LIMIT:
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, torch.cuda.empty_cache)
+
         try:
             async with AsyncClient.from_uri(self.upstream_uri) as client:
                 # Send transcription request

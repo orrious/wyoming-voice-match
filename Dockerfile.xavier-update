@@ -1,0 +1,2 @@
+FROM local/wyoming-voice-match-nx:1.9.1-cuda11.4
+COPY wyoming_voice_match/ /app/wyoming_voice_match/
